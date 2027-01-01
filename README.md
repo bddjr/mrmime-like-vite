@@ -42,7 +42,9 @@ const contentType = lookup(url.pathname) ?? "application/octet-stream"
 
 ## Build
 
-Run `pnpm install --frozen-lockfile` and `pnpm build` to regenerate `index.mjs` from the locked version of mrmime and the overrides in [build.mjs](build.mjs).
+Run `pnpm install --frozen-lockfile` and `pnpm build` to regenerate `index.mjs` from the locked version of mrmime and the overrides in [vite-mimes.mjs](vite-mimes.mjs).
+
+Run `node scripts/check-vite.mjs` to compare those overrides with Vite's `main` branch. GitHub Actions runs this check daily and opens an issue if the mappings differ or the registration code no longer matches the expected structure.
 
 ## License
 
