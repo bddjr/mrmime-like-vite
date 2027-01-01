@@ -1,0 +1,31 @@
+{
+  "name": "mrmime-like-vite",
+  "version": "2.0.1",
+  "description": "Look up MIME types by filename or extension using mrmime with Vite's overrides for .ico, .cur, .flac and .eot.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bddjr/mrmime-like-vite.git"
+  },
+  "main": "index.mjs",
+  "types": "index.d.ts",
+  "files": [
+    "index.mjs",
+    "index.d.ts"
+  ],
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "keywords": [
+    "mime",
+    "mime-type",
+    "mrmime",
+    "vite",
+    "extension"
+  ],
+  "author": "bddjr",
+  "license": "MIT",
+  "type": "module",
+  "devDependencies": {
+    "mrmime": "^2.0.1"
+  }
+}
