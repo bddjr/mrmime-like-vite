@@ -2,17 +2,11 @@ version: 2
 updates:
   - package-ecosystem: "npm"
     directory: "/"
+    allow:
+      - dependency-name: "mrmime"
     schedule:
       interval: "cron"
       cronjob: "0 0 * * *"
     versioning-strategy: increase
-    assignees:
-      - "bddjr"
-
-  - package-ecosystem: "github-actions"
-    directory: "/"
-    schedule:
-      interval: "cron"
-      cronjob: "0 0 * * *"
     assignees:
       - "bddjr"
