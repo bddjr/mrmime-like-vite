@@ -1,42 +1,87 @@
-import { execFileSync } from "node:child_process"
+import { parse } from "@babel/parser"
+import assert from "node:assert/strict"
+import fs from "node:fs"
 import { setTimeout as delay } from "node:timers/promises"
-import { overrides } from "../vite-mimes.mjs"
+import { mimes } from "mrmime"
 
 const path = "packages/vite/src/node/plugins/asset.ts"
-const marker = "<!-- check-vite-mime -->"
+const target = new URL("./vite-mimes.ts", import.meta.url)
+const readme = new URL("../README.md", import.meta.url)
 
-// Treat upstream TypeScript as text. Stop on unknown statements instead of
-// silently comparing only the assignments we happened to recognize.
-export function compare(source) {
-  const code = source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "")
-  const fn = /export\s+function\s+registerCustomMime\s*\(\s*\)\s*(?::\s*void\s*)?\{([^{}]*)\}/
-  const match = code.match(fn)
-  if (!match) return ["Cannot find or parse `registerCustomMime()`."]
-  const rest = code.replace(fn, "")
-  const problems = []
-  if (!/import\s+\*\s+as\s+mrmime\s+from\s+['"]mrmime['"]/.test(rest))
-    problems.push("Vite's mrmime import changed.")
-  if (!/^\s*registerCustomMime\s*\(\s*\)\s*;?\s*$/m.test(rest))
-    problems.push("Cannot find the call to `registerCustomMime()`.")
-  if (/\bmrmime\s*(?:\.\s*mimes\b|\[)/.test(rest))
-    problems.push("Found other mrmime table access outside `registerCustomMime()`.")
-  if (!/\bmrmime\.lookup\(\s*file\s*\)\s*\?\?\s*['"]application\/octet-stream['"]/.test(rest))
-    problems.push("Vite's MIME lookup or fallback changed.")
+function member(node, name) {
+  return node?.type === "MemberExpression" && !node.computed && node.property.name === name
+}
 
-  const remote = new Map()
-  for (const statement of match[1].split(/[;\n]/)) {
-    if (!statement.trim()) continue
-    const entry = statement.trim().match(/^mrmime\.mimes\.([\w-]+)\s*=\s*(['"])([\w.+-]+\/[\w.+-]+)\2$/)
-    if (!entry || remote.has(entry[1]))
-      return [...problems, "Unexpected or duplicate assignment in `registerCustomMime()`."]
-    remote.set(entry[1], entry[3])
+function isTable(node) {
+  return member(node, "mimes") && node.object.type === "Identifier" && node.object.name === "mrmime"
+}
+
+// Only copy statements whose effects can be computed without running Vite.
+export function extract(source) {
+  const { program } = parse(source, { sourceType: "module", plugins: ["typescript"] })
+  const exported = program.body.find(n => n.type === "ExportNamedDeclaration" &&
+    n.declaration?.id?.name === "registerCustomMime")
+  const fn = exported?.declaration
+  assert(fn?.type === "FunctionDeclaration" && !fn.async && !fn.generator && !fn.params.length &&
+    !fn.typeParameters && (!fn.returnType || fn.returnType.typeAnnotation.type === "TSVoidKeyword"),
+    "Cannot find a standalone registerCustomMime() function.")
+  assert(program.body.some(n => n.type === "ImportDeclaration" && n.source.value === "mrmime" &&
+    n.importKind !== "type" && n.specifiers.some(s => s.type === "ImportNamespaceSpecifier" && s.local.name === "mrmime")),
+    "Vite's mrmime import changed.")
+
+  const rest = source.slice(0, exported.start) + source.slice(exported.end)
+  const code = rest.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "")
+  assert(/^\s*registerCustomMime\s*\(\s*\)\s*;?\s*$/m.test(code), "Vite no longer calls registerCustomMime().")
+  assert(!/\bmrmime\s*(?:\.\s*mimes\b|\[)/.test(code), "Vite accesses mrmime.mimes outside registerCustomMime().")
+  assert(/\bmrmime\.lookup\(\s*file\s*\)\s*\?\?\s*['"]application\/octet-stream['"]/.test(code),
+    "Vite's MIME lookup or fallback changed.")
+
+  const entries = new Map()
+  function add(key, value) {
+    assert(typeof key === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(key) && !Object.hasOwn(Object.prototype, key),
+      "Unsupported extension or dynamic key.")
+    assert(value?.type === "StringLiteral" && /^[\w.+-]+\/[\w.+-]+$/.test(value.value),
+      "Expected a literal MIME type.")
+    entries.set(key, value.value)
   }
-  for (const ext of new Set([...Object.keys(overrides), ...remote.keys()])) {
-    const local = Object.hasOwn(overrides, ext) ? overrides[ext] : "absent"
-    const vite = remote.get(ext) ?? "absent"
-    if (local !== vite) problems.push(`\`.${ext}\`: local \`${local}\`, Vite \`${vite}\`.`)
+  for (const statement of fn.body.body) {
+    const e = statement.expression
+    if (e?.type === "AssignmentExpression" && e.operator === "=" &&
+        e.left.type === "MemberExpression" && isTable(e.left.object)) {
+      const { computed, property } = e.left
+      add(computed ? property.value : property.name, e.right)
+    } else if (e?.type === "CallExpression" && member(e.callee, "assign") &&
+        e.callee.object.name === "Object" && e.arguments.length === 2 &&
+        isTable(e.arguments[0]) && e.arguments[1].type === "ObjectExpression") {
+      for (const prop of e.arguments[1].properties) {
+        assert(prop.type === "ObjectProperty" && !prop.computed, "Expected literal properties in Object.assign().")
+        add(prop.key.name ?? prop.key.value, prop.value)
+      }
+    } else {
+      throw new Error("The function contains logic other than literal MIME assignments.")
+    }
   }
-  return problems
+  const text = source.slice(exported.start, exported.end)
+  return { entries, module: `import * as mrmime from 'mrmime'\n\n// https://github.com/vitejs/vite/blob/main/${path}\n${text}\n` }
+}
+
+async function sync({ entries, module }) {
+  const expected = { ...mimes, ...Object.fromEntries(entries) }
+  fs.writeFileSync(target, module)
+  await import("./build.mjs")
+  const built = await import("../index.mjs")
+  assert.deepEqual(built.mimes, expected)
+  for (const [ext, type] of Object.entries(expected)) {
+    assert.equal(built.lookup(`file.${ext}`), type)
+  }
+
+  const rows = Map.groupBy([...entries.keys()], key => entries.get(key))
+  const table = [...rows].map(([type, keys]) =>
+    `| ${keys.map(k => "`." + k + "`").join(", ")} | \`${type}\` |`).join("\n")
+  const doc = fs.readFileSync(readme, "utf8").replaceAll("\r\n", "\n")
+  const section = /(\| Extension \| MIME type \|\n\| --- \| --- \|\n)(?:\|[^\n]*\n)*/
+  assert(section.test(doc), "Could not locate the MIME table in README.md.")
+  fs.writeFileSync(readme, doc.replace(section, (_, header) => header + table + "\n"))
 }
 
 async function download(url, headers = {}) {
@@ -53,42 +98,36 @@ async function download(url, headers = {}) {
   }
 }
 
-function gh(...args) {
-  return execFileSync("gh", args, { encoding: "utf8" }).trim()
-}
-
-export function report(problems, link, run = gh) {
-  const api = `repos/${process.env.GITHUB_REPOSITORY}/issues`
-  const issues = JSON.parse(run("api", "--paginate", "--slurp",
-    `${api}?state=open&creator=github-actions%5Bbot%5D&per_page=100`))
-  const issue = issues.flat().find(i => !i.pull_request && i.user.login === "github-actions[bot]" && i.body?.startsWith(marker))
-  if (!problems.length) {
-    if (issue) run("api", "-X", "PATCH", `${api}/${issue.number}`, "-f", "state=closed", "-f", "state_reason=completed")
-    return
-  }
-  const details = [marker, "", ...problems.map(p => `- ${p}`), ""].join("\n")
-  if (issue?.body.replaceAll("\r\n", "\n").startsWith(details + "\n")) return
-  const body = `${details}\n[Vite source](${link}) · [Local overrides](https://github.com/${process.env.GITHUB_REPOSITORY}/blob/main/vite-mimes.mjs)`
-  if (issue) run("api", "-X", "PATCH", `${api}/${issue.number}`, "-f", `body=${body}`)
-  else run("api", "-X", "POST", api, "-f", "title=Review Vite MIME overrides", "-f", `body=${body}`, "-F", "assignees[]=bddjr")
+function output(key, value) {
+  if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`)
 }
 
 if (import.meta.main) {
-  const headers = { accept: "application/vnd.github.sha" }
-  if (process.env.GH_TOKEN) headers.authorization = `Bearer ${process.env.GH_TOKEN}`
-  let link = "https://github.com/vitejs/vite"
-  let problems
+  let reason = "Cannot download the Vite asset plugin."
   try {
-    const sha = (await download("https://api.github.com/repos/vitejs/vite/commits/main", headers))?.trim()
-    if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("Could not resolve Vite main")
-    link += `/blob/${sha}/${path}`
+    const sha = (await download("https://api.github.com/repos/vitejs/vite/commits/main",
+      { accept: "application/vnd.github.sha" }))?.trim()
+    assert(/^[a-f0-9]{40}$/.test(sha), "Could not resolve Vite main")
+    const link = `https://github.com/vitejs/vite/blob/${sha}/${path}`
+    console.log(link)
+    output("source", link)
     const source = await download(`https://raw.githubusercontent.com/vitejs/vite/${sha}/${path}`)
-    problems = source === null ? [`Vite source file not found: ${path}`] : compare(source)
+    assert(source, "Vite source file not found")
+    reason = "Cannot copy registerCustomMime() as a standalone function."
+    const candidate = extract(source)
+    if (fs.existsSync(target) && fs.readFileSync(target, "utf8").replaceAll("\r\n", "\n") === candidate.module) {
+      console.log("registerCustomMime() matches Vite.")
+    } else if (process.argv.includes("--sync")) {
+      reason = "The copied function failed build or lookup validation."
+      await sync(candidate)
+      console.log("Copied registerCustomMime() and verified the generated package.")
+    } else {
+      console.log("registerCustomMime() changed. Run with --sync to apply and verify it.")
+      process.exitCode = 1
+    }
   } catch (error) {
     console.error(error)
-    problems = ["Could not check Vite's source. See the Check Vite MIME overrides workflow logs."]
+    output("problem", reason)
+    process.exitCode = 1
   }
-  console.log(link, problems.length ? problems.join("\n") : "MIME overrides match.")
-  if (process.argv.includes("--report")) report(problems, link)
-  if (problems.length) process.exitCode = 1
 }

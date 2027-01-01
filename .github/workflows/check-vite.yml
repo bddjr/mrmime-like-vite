@@ -6,13 +6,15 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
   issues: write
 
 concurrency: check-vite-mime
 
 jobs:
   check:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -21,7 +23,34 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: "24"
-      - run: node scripts/check-vite.mjs --report
+          node-version: "26"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: "12"
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: node --test scripts/check-vite.test.mjs
+      - id: sync
+        run: node scripts/check-vite.mjs --sync
+      - uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
+        with:
+          branch: automation/vite-mime
+          base: main
+          delete-branch: true
+          add-paths: |
+            scripts/vite-mimes.ts
+            index.mjs
+            README.md
+          commit-message: Sync registerCustomMime from Vite
+          title: Sync registerCustomMime from Vite
+          body: |
+            Copy the function from [Vite](${{ steps.sync.outputs.source }}) and refresh the generated MIME table.
+            The build and lookup checks passed on Node.js 26.
+          assignees: bddjr
+      - name: Report failures or close the resolved issue
+        if: ${{ !cancelled() }}
+        run: node scripts/report-vite.mjs
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ steps.sync.outputs.source }}
+          PROBLEM: ${{ steps.sync.outputs.problem }}
+          JOB_STATUS: ${{ job.status }}

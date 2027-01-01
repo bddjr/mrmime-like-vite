@@ -13,7 +13,7 @@
     "index.d.ts"
   ],
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node scripts/build.mjs"
   },
   "keywords": [
     "mime",
@@ -26,6 +26,7 @@
   "license": "MIT",
   "type": "module",
   "devDependencies": {
+    "@babel/parser": "^8.1.9",
     "mrmime": "^2.0.1"
   }
 }
